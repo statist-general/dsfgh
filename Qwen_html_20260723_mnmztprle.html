@@ -1,0 +1,731 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<title>Викторина против Пресса</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { overflow: hidden; background: #000; font-family: 'Courier New', monospace; }
+  canvas { display: block; }
+  #ui {
+    position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+    pointer-events: none; color: #fff;
+  }
+  #hud {
+    position: absolute; top: 15px; left: 15px;
+    background: rgba(0,0,0,0.6); padding: 12px 18px;
+    border: 2px solid #0f0; border-radius: 8px;
+    font-size: 16px; line-height: 1.6;
+  }
+  #hud span.ok { color: #0f0; }
+  #hud span.bad { color: #f44; }
+  #hud span.warn { color: #ff0; }
+  #hint {
+    position: absolute; bottom: 15px; left: 15px;
+    background: rgba(0,0,0,0.6); padding: 10px 14px;
+    border: 1px solid #0ff; border-radius: 6px;
+    font-size: 13px; color: #0ff;
+  }
+  #pressBar {
+    position: absolute; top: 15px; right: 15px;
+    width: 220px; background: rgba(0,0,0,0.6);
+    border: 2px solid #f44; border-radius: 8px;
+    padding: 8px; font-size: 13px;
+  }
+  #pressBar .bar {
+    height: 14px; background: #333; border-radius: 4px;
+    overflow: hidden; margin-top: 4px;
+  }
+  #pressBar .fill {
+    height: 100%; background: linear-gradient(90deg,#0f0,#ff0,#f44);
+    transition: width 0.3s;
+  }
+  #message {
+    position: absolute; top: 50%; left: 50%;
+    transform: translate(-50%,-50%);
+    font-size: 48px; font-weight: bold;
+    padding: 30px 50px; border-radius: 12px;
+    display: none; text-align: center;
+  }
+  #message.win { background: rgba(0,180,0,0.85); border: 4px solid #0f0; color: #fff; }
+  #message.lose { background: rgba(180,0,0,0.85); border: 4px solid #f44; color: #fff; }
+  #restart {
+    display: block; margin: 20px auto 0;
+    padding: 10px 25px; font-size: 18px;
+    background: #222; color: #fff; border: 2px solid #fff;
+    border-radius: 6px; cursor: pointer; pointer-events: auto;
+  }
+  #restart:hover { background: #444; }
+  #viewLabel {
+    position: absolute; top: 50%; left: 50%;
+    transform: translate(-50%,-50%);
+    font-size: 24px; color: #0ff;
+    background: rgba(0,0,0,0.5); padding: 8px 20px;
+    border-radius: 6px; opacity: 0;
+    transition: opacity 0.5s;
+    pointer-events: none;
+  }
+  #viewLabel.show { opacity: 1; }
+</style>
+</head>
+<body>
+<div id="ui">
+  <div id="hud">
+    <div>✅ Верно: <span class="ok" id="correctCount">0</span> / 20</div>
+    <div>❌ Ошибки: <span class="bad" id="mistakeCount">0</span> / 10</div>
+    <div>⏱ До вопроса: <span class="warn" id="timer">15</span>с</div>
+  </div>
+  <div id="pressBar">
+    <div>🔴 Давление пресса</div>
+    <div class="bar"><div class="fill" id="pressFill" style="width:0%"></div></div>
+    <div id="pressStatus" style="margin-top:4px;">Стабильно</div>
+  </div>
+  <div id="hint">[A] — повернуть голову к окну / к монитору<br>[1][2][3][4] — выбрать ответ</div>
+  <div id="viewLabel"></div>
+  <div id="message">
+    <div id="msgText"></div>
+    <button id="restart">Играть снова</button>
+  </div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+// ============ СЦЕНА ============
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x1a1a22);
+scene.fog = new THREE.Fog(0x1a1a22, 15, 40);
+
+const camera = new THREE.PerspectiveCamera(70, innerWidth/innerHeight, 0.1, 100);
+camera.position.set(0, 1.55, 0); // голова игрока в кресле
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth/innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+// ============ ОСВЕЩЕНИЕ ============
+const ambient = new THREE.AmbientLight(0x606070, 0.6);
+scene.add(ambient);
+
+// Лампа над компьютером (тёплый свет)
+const deskLamp = new THREE.PointLight(0xffddaa, 1.2, 8, 2);
+deskLamp.position.set(0, 2.4, -1.5);
+deskLamp.castShadow = true;
+scene.add(deskLamp);
+
+// Свет в комнате с прессом (холодный индустриальный)
+const pressLight = new THREE.PointLight(0xaaccff, 1.0, 10, 2);
+pressLight.position.set(5, 2.5, 0);
+scene.add(pressLight);
+
+// Направленный свет для теней
+const dirLight = new THREE.DirectionalLight(0xffffff, 0.3);
+dirLight.position.set(3, 5, 2);
+scene.add(dirLight);
+
+// ============ МАТЕРИАЛЫ ============
+const matFloor = new THREE.MeshLambertMaterial({ color: 0x6b5a3e });
+const matWall = new THREE.MeshLambertMaterial({ color: 0xc9b896 });
+const matCeiling = new THREE.MeshLambertMaterial({ color: 0xe8dcc0 });
+const matWood = new THREE.MeshLambertMaterial({ color: 0x8b5a2b });
+const matDarkWood = new THREE.MeshLambertMaterial({ color: 0x4a2f1a });
+const matMetal = new THREE.MeshStandardMaterial({ color: 0x888890, metalness: 0.8, roughness: 0.4 });
+const matDarkMetal = new THREE.MeshStandardMaterial({ color: 0x3a3a40, metalness: 0.9, roughness: 0.3 });
+const matPlastic = new THREE.MeshLambertMaterial({ color: 0xd0d0c8 });
+const matBlackPlastic = new THREE.MeshLambertMaterial({ color: 0x222225 });
+const matFabric = new THREE.MeshLambertMaterial({ color: 0x3a3a55 });
+const matApple = new THREE.MeshLambertMaterial({ color: 0xcc2020 });
+const matLeaf = new THREE.MeshLambertMaterial({ color: 0x2a7a2a });
+const matGlass = new THREE.MeshPhysicalMaterial({
+  color: 0xaaddff, transparent: true, opacity: 0.15,
+  roughness: 0.05, transmission: 0.9
+});
+
+// ============ КОМНАТА ИГРОКА ============
+// Пол
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(8, 8), matFloor);
+floor.rotation.x = -Math.PI/2;
+floor.receiveShadow = true;
+scene.add(floor);
+
+// Потолок
+const ceiling = new THREE.Mesh(new THREE.PlaneGeometry(8, 8), matCeiling);
+ceiling.rotation.x = Math.PI/2;
+ceiling.position.y = 3;
+scene.add(ceiling);
+
+// Задняя стена
+const backWall = new THREE.Mesh(new THREE.PlaneGeometry(8, 3), matWall);
+backWall.position.set(0, 1.5, -4);
+scene.add(backWall);
+
+// Левая стена
+const leftWall = new THREE.Mesh(new THREE.PlaneGeometry(8, 3), matWall);
+leftWall.rotation.y = Math.PI/2;
+leftWall.position.set(-4, 1.5, 0);
+scene.add(leftWall);
+
+// Правая стена — С ОКНОМ в соседнюю комнату
+// Окно: от x=3.99, z от -1 до 1, y от 0.8 до 2.3
+// Стена состоит из 4 частей вокруг окна
+function makeWallPart(w, h, x, y, z) {
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), matWall);
+  m.rotation.y = -Math.PI/2;
+  m.position.set(x, y, z);
+  return m;
+}
+// Над окном
+scene.add(makeWallPart(8, 0.7, 4, 2.65, 0));
+// Под окном
+scene.add(makeWallPart(8, 0.8, 4, 0.4, 0));
+// Слева от окна
+scene.add(makeWallPart(3, 1.5, 4, 1.55, -2.5));
+// Справа от окна
+scene.add(makeWallPart(3, 1.5, 4, 1.55, 2.5));
+
+// Рама окна
+const frameMat = new THREE.MeshLambertMaterial({ color: 0xf0f0e8 });
+function makeFrame(w, h, d, x, y, z) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(d, h, w), frameMat);
+  m.position.set(x, y, z);
+  return m;
+}
+scene.add(makeFrame(2.1, 0.08, 0.15, 4, 2.34, 0)); // верх
+scene.add(makeFrame(2.1, 0.08, 0.15, 4, 0.76, 0)); // низ
+scene.add(makeFrame(0.08, 1.58, 0.15, 4, 1.55, -1.01)); // лево
+scene.add(makeFrame(0.08, 1.58, 0.15, 4, 1.55, 1.01));  // право
+scene.add(makeFrame(0.04, 1.5, 0.1, 4, 1.55, 0)); // перемычка
+
+// Стекло в окне
+const glass = new THREE.Mesh(new THREE.PlaneGeometry(2, 1.5), matGlass);
+glass.rotation.y = -Math.PI/2;
+glass.position.set(3.98, 1.55, 0);
+scene.add(glass);
+
+// Подоконник
+const sill = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.06, 2.2), frameMat);
+sill.position.set(3.85, 0.77, 0);
+scene.add(sill);
+
+// ============ КОМНАТА С ПРЕССОМ (справа) ============
+// Пол
+const floor2 = new THREE.Mesh(new THREE.PlaneGeometry(6, 6), new THREE.MeshLambertMaterial({ color: 0x555560 }));
+floor2.rotation.x = -Math.PI/2;
+floor2.position.set(7, 0, 0);
+floor2.receiveShadow = true;
+scene.add(floor2);
+
+// Потолок
+const ceiling2 = new THREE.Mesh(new THREE.PlaneGeometry(6, 6), new THREE.MeshLambertMaterial({ color: 0x3a3a42 }));
+ceiling2.rotation.x = Math.PI/2;
+ceiling2.position.set(7, 3, 0);
+scene.add(ceiling2);
+
+// Задняя стена
+const backWall2 = new THREE.Mesh(new THREE.PlaneGeometry(6, 3), new THREE.MeshLambertMaterial({ color: 0x4a4a52 }));
+backWall2.position.set(7, 1.5, -3);
+scene.add(backWall2);
+
+// Дальняя правая стена
+const rightWall2 = new THREE.Mesh(new THREE.PlaneGeometry(6, 3), new THREE.MeshLambertMaterial({ color: 0x4a4a52 }));
+rightWall2.rotation.y = -Math.PI/2;
+rightWall2.position.set(10, 1.5, 0);
+scene.add(rightWall2);
+
+// Передняя стена (частично)
+const frontWall2 = new THREE.Mesh(new THREE.PlaneGeometry(6, 3), new THREE.MeshLambertMaterial({ color: 0x4a4a52 }));
+frontWall2.rotation.y = Math.PI;
+frontWall2.position.set(7, 1.5, 3);
+scene.add(frontWall2);
+
+// ============ СТОЛ И КОМПЬЮТЕР (2000-е) ============
+// Стол
+const deskTop = new THREE.Mesh(new THREE.BoxGeometry(1.8, 0.05, 0.9), matWood);
+deskTop.position.set(0, 0.75, -1.5);
+deskTop.castShadow = true; deskTop.receiveShadow = true;
+scene.add(deskTop);
+
+// Ножки стола
+for (let x of [-0.85, 0.85]) {
+  for (let z of [-1.1, -1.9]) {
+    const leg = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.75, 0.05), matWood);
+    leg.position.set(x, 0.375, z);
+    leg.castShadow = true;
+    scene.add(leg);
+  }
+}
+
+// Системный блок (бежевый, как в 2000-х)
+const sysUnit = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.5, 0.5), matPlastic);
+sysUnit.position.set(-0.6, 1.03, -1.5);
+sysUnit.castShadow = true;
+scene.add(sysUnit);
+// Дисковод
+const cdDrive = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.03, 0.02), matBlackPlastic);
+cdDrive.position.set(-0.6, 1.18, -1.24);
+scene.add(cdDrive);
+// Кнопка питания
+const pwrBtn = new THREE.Mesh(new THREE.CylinderGeometry(0.015, 0.015, 0.01, 12), new THREE.MeshLambertMaterial({color:0x40c040, emissive:0x208020}));
+pwrBtn.rotation.x = Math.PI/2;
+pwrBtn.position.set(-0.6, 1.0, -1.24);
+scene.add(pwrBtn);
+
+// Монитор (ЭЛТ-подобный, толстый)
+const monitorBody = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.55, 0.55), matPlastic);
+monitorBody.position.set(0, 1.28, -1.65);
+monitorBody.castShadow = true;
+scene.add(monitorBody);
+// Задняя выпуклость (как у старых мониторов)
+const monitorBack = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.45, 0.2), matPlastic);
+monitorBack.position.set(0, 1.28, -1.98);
+scene.add(monitorBack);
+
+// Экран монитора — canvas-текстура
+const screenCanvas = document.createElement('canvas');
+screenCanvas.width = 512; screenCanvas.height = 512;
+const screenCtx = screenCanvas.getContext('2d');
+const screenTexture = new THREE.CanvasTexture(screenCanvas);
+
+const screenMat = new THREE.MeshBasicMaterial({ map: screenTexture });
+const screen = new THREE.Mesh(new THREE.PlaneGeometry(0.58, 0.44), screenMat);
+screen.position.set(0, 1.28, -1.374);
+scene.add(screen);
+
+// Подставка монитора
+const stand = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.05, 0.3), matPlastic);
+stand.position.set(0, 0.775, -1.65);
+scene.add(stand);
+
+// Клавиатура
+const keyboard = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.02, 0.18), matBlackPlastic);
+keyboard.position.set(0, 0.785, -1.2);
+keyboard.castShadow = true;
+scene.add(keyboard);
+// Клавиши (упрощённо — ряды)
+for (let row = 0; row < 4; row++) {
+  for (let col = 0; col < 12; col++) {
+    const key = new THREE.Mesh(
+      new THREE.BoxGeometry(0.03, 0.008, 0.03),
+      new THREE.MeshLambertMaterial({ color: 0x3a3a3a })
+    );
+    key.position.set(-0.2 + col*0.035, 0.8, -1.12 - row*0.04);
+    scene.add(key);
+  }
+}
+
+// Мышь
+const mouse = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.025, 0.1), matPlastic);
+mouse.position.set(0.5, 0.787, -1.2);
+scene.add(mouse);
+// Провод мыши (упрощённо — цилиндр)
+const mouseWire = new THREE.Mesh(new THREE.CylinderGeometry(0.003, 0.003, 0.3, 6), matBlackPlastic);
+mouseWire.rotation.z = Math.PI/2;
+mouseWire.position.set(0.5, 0.787, -1.3);
+scene.add(mouseWire);
+
+// ============ КРЕСЛО ============
+const chairGroup = new THREE.Group();
+// Сиденье
+const seat = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.1, 0.55), matFabric);
+seat.position.set(0, 0.55, 0);
+chairGroup.add(seat);
+// Спинка
+const backrest = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.7, 0.1), matFabric);
+backrest.position.set(0, 0.95, 0.25);
+chairGroup.add(backrest);
+// Подлокотники
+for (let x of [-0.3, 0.3]) {
+  const arm = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.05, 0.45), matDarkWood);
+  arm.position.set(x, 0.72, 0.05);
+  chairGroup.add(arm);
+  const armSupport = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.2, 0.06), matDarkWood);
+  armSupport.position.set(x, 0.62, 0.2);
+  chairGroup.add(armSupport);
+}
+// Ножка-звезда
+const chairPole = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 0.4, 12), matMetal);
+chairPole.position.set(0, 0.3, 0);
+chairGroup.add(chairPole);
+// Колёсики
+for (let i = 0; i < 5; i++) {
+  const ang = (i/5) * Math.PI*2;
+  const arm = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.03, 0.3), matMetal);
+  arm.position.set(Math.sin(ang)*0.15, 0.1, Math.cos(ang)*0.15);
+  arm.rotation.y = -ang;
+  chairGroup.add(arm);
+  const wheel = new THREE.Mesh(new THREE.SphereGeometry(0.04, 8, 8), matBlackPlastic);
+  wheel.position.set(Math.sin(ang)*0.28, 0.04, Math.cos(ang)*0.28);
+  chairGroup.add(wheel);
+}
+chairGroup.position.set(0, 0, -0.7);
+scene.add(chairGroup);
+
+// ============ ГИДРАВЛИЧЕСКИЙ ПРЕСС ============
+const pressGroup = new THREE.Group();
+pressGroup.position.set(7, 0, 0);
+
+// Основание пресса (тяжёлая плита)
+const base = new THREE.Mesh(new THREE.BoxGeometry(2, 0.3, 1.5), matDarkMetal);
+base.position.y = 0.15;
+base.castShadow = true; base.receiveShadow = true;
+pressGroup.add(base);
+
+// Две вертикальные колонны
+for (let x of [-0.8, 0.8]) {
+  const column = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.12, 2.5, 16), matMetal);
+  column.position.set(x, 1.55, 0);
+  column.castShadow = true;
+  pressGroup.add(column);
+  // Гайки/крепления
+  const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.16, 0.08, 16), matDarkMetal);
+  cap.position.set(x, 2.8, 0);
+  pressGroup.add(cap);
+}
+
+// Верхняя перекладина
+const topBeam = new THREE.Mesh(new THREE.BoxGeometry(2, 0.25, 1.5), matDarkMetal);
+topBeam.position.y = 2.9;
+topBeam.castShadow = true;
+pressGroup.add(topBeam);
+
+// Гидравлический цилиндр (в центре сверху)
+const cylinder = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.2, 0.8, 16), matMetal);
+cylinder.position.y = 2.4;
+pressGroup.add(cylinder);
+
+// Поршень (движущаяся часть)
+const pistonGroup = new THREE.Group();
+const pistonRod = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 0.5, 12), matMetal);
+pistonRod.position.y = -0.25;
+pistonGroup.add(pistonRod);
+// Нижняя плита поршня (давящая)
+const pistonPlate = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.15, 1.2), matDarkMetal);
+pistonPlate.position.y = -0.55;
+pistonPlate.castShadow = true;
+pistonGroup.add(pistonPlate);
+pistonGroup.position.y = 2.0; // начальное положение
+pressGroup.add(pistonGroup);
+
+// Нижняя платформа (на которой лежит яблоко)
+const lowerPlate = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.1, 1.2), matMetal);
+lowerPlate.position.y = 0.35;
+pressGroup.add(lowerPlate);
+
+// ЯБЛОКО
+const appleGroup = new THREE.Group();
+const apple = new THREE.Mesh(new THREE.SphereGeometry(0.12, 20, 16), matApple);
+apple.scale.y = 0.9;
+appleGroup.add(apple);
+// Блик
+const appleHighlight = new THREE.Mesh(
+  new THREE.SphereGeometry(0.04, 8, 8),
+  new THREE.MeshBasicMaterial({ color: 0xff8080 })
+);
+appleHighlight.position.set(-0.05, 0.05, 0.08);
+appleGroup.add(appleHighlight);
+// Хвостик
+const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.005, 0.05, 6), new THREE.MeshLambertMaterial({color:0x4a2a10}));
+stem.position.y = 0.12;
+appleGroup.add(stem);
+// Листик
+const leaf = new THREE.Mesh(new THREE.SphereGeometry(0.03, 8, 6), matLeaf);
+leaf.scale.set(1, 0.3, 2);
+leaf.position.set(0.03, 0.13, 0);
+leaf.rotation.z = -0.5;
+appleGroup.add(leaf);
+
+appleGroup.position.y = 0.52;
+pressGroup.add(appleGroup);
+
+scene.add(pressGroup);
+
+// Индустриальные детали в комнате пресса
+// Бочка
+const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.3, 0.8, 16), new THREE.MeshLambertMaterial({color:0x405060}));
+barrel.position.set(9, 0.4, -2);
+barrel.castShadow = true;
+scene.add(barrel);
+// Ящик
+const crate = new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.5, 0.6), matDarkWood);
+crate.position.set(8.8, 0.25, 2);
+crate.castShadow = true;
+scene.add(crate);
+
+// ============ ИГРОВАЯ ЛОГИКА ============
+const questions = [
+  { q: "Столица Франции?", opts: ["Лондон","Берлин","Париж","Мадрид"], correct: 2 },
+  { q: "2 + 2 × 2 = ?", opts: ["6","8","4","10"], correct: 0 },
+  { q: "Сколько планет в Солнечной системе?", opts: ["7","8","9","10"], correct: 1 },
+  { q: "Автор 'Война и мир'?", opts: ["Достоевский","Толстой","Чехов","Пушкин"], correct: 1 },
+  { q: "Химическая формула воды?", opts: ["CO2","H2O","O2","NaCl"], correct: 1 },
+  { q: "Сколько минут в часе?", opts: ["30","45","60","90"], correct: 2 },
+  { q: "Самая длинная река мира?", opts: ["Волга","Амазонка","Нил","Миссисипи"], correct: 2 },
+  { q: "Кто написал 'Евгений Онегин'?", opts: ["Лермонтов","Пушкин","Гоголь","Тургенев"], correct: 1 },
+  { q: "Сколько дней в високосном году?", opts: ["365","366","364","367"], correct: 1 },
+  { q: "Столица Японии?", opts: ["Пекин","Сеул","Токио","Бангкок"], correct: 2 },
+  { q: "Скорость света (км/с, приближённо)?", opts: ["150 000","300 000","500 000","1 000 000"], correct: 1 },
+  { q: "Сколько континентов на Земле?", opts: ["5","6","7","8"], correct: 2 },
+  { q: "Год начала Второй мировой войны?", opts: ["1914","1939","1941","1945"], correct: 1 },
+  { q: "Самое большое животное?", opts: ["Слон","Синий кит","Жираф","Акула"], correct: 1 },
+  { q: "Сколько струн у гитары классической?", opts: ["4","5","6","8"], correct: 2 },
+  { q: "Кто нарисовал 'Мону Лизу'?", opts: ["Рафаэль","Микеланджело","Да Винчи","Рембрандт"], correct: 2 },
+  { q: "Сколько байт в килобайте (в двоичной системе)?", opts: ["100","1000","1024","2048"], correct: 2 },
+  { q: "Какой газ мы вдыхаем?", opts: ["CO2","Азот","Кислород","Водород"], correct: 2 },
+  { q: "Столица Австралии?", opts: ["Сидней","Мельбурн","Канберра","Перт"], correct: 2 },
+  { q: "Сколько зубов у взрослого человека?", opts: ["28","30","32","34"], correct: 2 },
+  { q: "Кто открыл Америку?", opts: ["Магеллан","Колумб","Веспуччи","Кук"], correct: 1 },
+  { q: "Формула площади круга?", opts: ["πr","2πr","πr²","πd"], correct: 2 },
+  { q: "Самая высокая гора?", opts: ["К2","Эльбрус","Эверест","Килиманджаро"], correct: 2 },
+  { q: "Валюта Великобритании?", opts: ["Евро","Доллар","Фунт","Франк"], correct: 2 },
+  { q: "Сколько цветов в радуге?", opts: ["5","6","7","8"], correct: 2 },
+];
+
+let state = {
+  correct: 0,
+  mistakes: 0,
+  currentQ: null,
+  usedIdx: [],
+  pressHeight: 2.0, // высота поршня над платформой (2.0 — вверху, 0 — раздавило)
+  pressSpeed: 0.05, // базовая скорость опускания (единиц/сек)
+  pressSpeedMod: 0, // модификатор от ответов
+  questionTimer: 15,
+  gameOver: false,
+  lastTime: performance.now(),
+  cameraYaw: 0, // 0 = смотрим на монитор, -PI/2 = смотрим на окно
+  targetYaw: 0,
+};
+
+function pickQuestion() {
+  let available = [];
+  for (let i = 0; i < questions.length; i++) {
+    if (!state.usedIdx.includes(i)) available.push(i);
+  }
+  if (available.length === 0) {
+    state.usedIdx = [];
+    available = questions.map((_,i)=>i);
+  }
+  const idx = available[Math.floor(Math.random()*available.length)];
+  state.usedIdx.push(idx);
+  state.currentQ = questions[idx];
+  state.questionTimer = 15;
+  drawScreen();
+}
+
+function drawScreen() {
+  const ctx = screenCtx;
+  // Фон — синий как в старых ОС
+  const grad = ctx.createLinearGradient(0,0,0,512);
+  grad.addColorStop(0, '#000080');
+  grad.addColorStop(1, '#000040');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0,0,512,512);
+  
+  // Заголовок окна
+  ctx.fillStyle = '#000080';
+  ctx.fillRect(20, 20, 472, 32);
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 18px Courier New';
+  ctx.fillText('🎯 ВИКТОРИНА.exe', 30, 42);
+  
+  if (!state.currentQ) return;
+  
+  // Окно с вопросом
+  ctx.fillStyle = '#c0c0c0';
+  ctx.fillRect(20, 70, 472, 420);
+  ctx.strokeStyle = '#808080';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(20, 70, 472, 420);
+  
+  // Вопрос
+  ctx.fillStyle = '#000';
+  ctx.font = 'bold 20px Courier New';
+  wrapText(ctx, state.currentQ.q, 40, 110, 432, 26);
+  
+  // Варианты
+  ctx.font = '18px Courier New';
+  state.currentQ.opts.forEach((opt, i) => {
+    const y = 230 + i * 55;
+    ctx.fillStyle = '#e0e0e0';
+    ctx.fillRect(40, y - 25, 432, 40);
+    ctx.strokeStyle = '#606060';
+    ctx.strokeRect(40, y - 25, 432, 40);
+    ctx.fillStyle = '#000';
+    ctx.fillText(`[${i+1}] ${opt}`, 55, y);
+  });
+  
+  // Таймер внизу
+  ctx.fillStyle = '#000';
+  ctx.font = 'bold 16px Courier New';
+  ctx.fillText(`⏱ ${Math.ceil(state.questionTimer)}с`, 40, 475);
+  ctx.fillText(`✅${state.correct}/20`, 200, 475);
+  ctx.fillText(`❌${state.mistakes}/10`, 340, 475);
+  
+  screenTexture.needsUpdate = true;
+}
+
+function wrapText(ctx, text, x, y, maxW, lineH) {
+  const words = text.split(' ');
+  let line = '';
+  for (let w of words) {
+    const test = line + w + ' ';
+    if (ctx.measureText(test).width > maxW && line) {
+      ctx.fillText(line, x, y);
+      line = w + ' ';
+      y += lineH;
+    } else line = test;
+  }
+  ctx.fillText(line, x, y);
+}
+
+function answer(idx) {
+  if (state.gameOver || !state.currentQ) return;
+  if (idx === state.currentQ.correct) {
+    state.correct++;
+    state.pressHeight = Math.min(2.0, state.pressHeight + 0.25);
+    state.pressSpeedMod = Math.max(-0.03, state.pressSpeedMod - 0.01);
+    flashFeedback(true);
+  } else {
+    state.mistakes++;
+    state.pressHeight = Math.max(0, state.pressHeight - 0.15);
+    state.pressSpeedMod = Math.min(0.15, state.pressSpeedMod + 0.02);
+    flashFeedback(false);
+  }
+  updateHUD();
+  checkEnd();
+  if (!state.gameOver) pickQuestion();
+}
+
+function flashFeedback(ok) {
+  const lbl = document.getElementById('viewLabel');
+  lbl.textContent = ok ? '✅ ВЕРНО! Пресс замедляется' : '❌ НЕВЕРНО! Пресс ускоряется';
+  lbl.style.color = ok ? '#0f0' : '#f44';
+  lbl.classList.add('show');
+  setTimeout(()=>lbl.classList.remove('show'), 1200);
+}
+
+function updateHUD() {
+  document.getElementById('correctCount').textContent = state.correct;
+  document.getElementById('mistakeCount').textContent = state.mistakes;
+  document.getElementById('timer').textContent = Math.ceil(state.questionTimer);
+  const danger = Math.max(0, Math.min(100, (1 - state.pressHeight/2.0) * 100));
+  document.getElementById('pressFill').style.width = danger + '%';
+  const status = document.getElementById('pressStatus');
+  if (danger < 30) { status.textContent = '🟢 Безопасно'; status.style.color='#0f0'; }
+  else if (danger < 60) { status.textContent = '🟡 Внимание'; status.style.color='#ff0'; }
+  else if (danger < 85) { status.textContent = '🟠 Опасно!'; status.style.color='#f80'; }
+  else { status.textContent = '🔴 КРИТИЧНО!'; status.style.color='#f44'; }
+}
+
+function checkEnd() {
+  if (state.correct >= 20) endGame(true);
+  else if (state.mistakes >= 10) endGame(false, 'Слишком много ошибок!');
+  else if (state.pressHeight <= 0.05) endGame(false, 'Пресс раздавил яблоко!');
+}
+
+function endGame(win, reason) {
+  state.gameOver = true;
+  const msg = document.getElementById('message');
+  const txt = document.getElementById('msgText');
+  if (win) {
+    msg.className = 'win';
+    txt.innerHTML = '🏆 ПОБЕДА!<br><span style="font-size:22px">Яблоко спасено!<br>Верных ответов: ' + state.correct;
+  } else {
+    msg.className = 'lose';
+    txt.innerHTML = '💥 ПОРАЖЕНИЕ!<br><span style="font-size:22px">' + (reason || 'Яблоко раздавлено!') + '<br>Верных: ' + state.correct + ' / Ошибок: ' + state.mistakes;
+  }
+  msg.style.display = 'block';
+}
+
+document.getElementById('restart').onclick = () => {
+  state = {
+    correct: 0, mistakes: 0, currentQ: null, usedIdx: [],
+    pressHeight: 2.0, pressSpeed: 0.05, pressSpeedMod: 0,
+    questionTimer: 15, gameOver: false, lastTime: performance.now(),
+    cameraYaw: 0, targetYaw: 0,
+  };
+  document.getElementById('message').style.display = 'none';
+  pistonGroup.position.y = 2.0;
+  appleGroup.visible = true;
+  appleGroup.scale.set(1,1,1);
+  pickQuestion();
+  updateHUD();
+};
+
+// ============ УПРАВЛЕНИЕ ============
+addEventListener('keydown', e => {
+  if (state.gameOver) return;
+  if (e.key === 'a' || e.key === 'A' || e.key === 'ф' || e.key === 'Ф') {
+    state.targetYaw = state.targetYaw === 0 ? -Math.PI/2 : 0;
+  }
+  if (['1','2','3','4'].includes(e.key)) {
+    answer(parseInt(e.key) - 1);
+  }
+});
+
+// ============ АНИМАЦИЯ ============
+function animate() {
+  requestAnimationFrame(animate);
+  const now = performance.now();
+  const dt = Math.min(0.05, (now - state.lastTime) / 1000);
+  state.lastTime = now;
+  
+  if (!state.gameOver) {
+    // Таймер вопроса
+    state.questionTimer -= dt;
+    if (state.questionTimer <= 0) {
+      // Медлительность — штраф
+      state.mistakes++;
+      state.pressSpeedMod = Math.min(0.15, state.pressSpeedMod + 0.03);
+      flashFeedback(false);
+      updateHUD();
+      checkEnd();
+      if (!state.gameOver) pickQuestion();
+    }
+    updateHUD();
+    
+    // Пресс опускается
+    const speed = state.pressSpeed + state.pressSpeedMod;
+    state.pressHeight = Math.max(0, state.pressHeight - speed * dt);
+    pistonGroup.position.y = 0.35 + state.pressHeight + 0.55; // позиция поршня
+    
+    // Если пресс почти раздавил — яблоко сплющивается
+    if (state.pressHeight < 0.2) {
+      const squish = Math.max(0.1, state.pressHeight / 0.2);
+      appleGroup.scale.y = squish;
+      appleGroup.scale.x = 1 + (1-squish)*0.5;
+      appleGroup.scale.z = 1 + (1-squish)*0.5;
+    }
+    if (state.pressHeight <= 0.05 && !state.gameOver) {
+      checkEnd();
+    }
+    
+    // Мерцание лампы в комнате пресса при опасности
+    const danger = 1 - state.pressHeight/2.0;
+    if (danger > 0.7) {
+      pressLight.intensity = 1.0 + Math.sin(now*0.02) * 0.3 * danger;
+    } else {
+      pressLight.intensity = 1.0;
+    }
+  }
+  
+  // Плавный поворот камеры
+  state.cameraYaw += (state.targetYaw - state.cameraYaw) * Math.min(1, dt * 3);
+  camera.rotation.y = state.cameraYaw;
+  
+  renderer.render(scene, camera);
+}
+
+// ============ СТАРТ ============
+pickQuestion();
+updateHUD();
+animate();
+</script>
+</body>
+</html>
